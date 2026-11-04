@@ -1,0 +1,7 @@
+<!doctype html><meta charset="utf-8"><title>Result</title>
+<h2 id="r"></h2>
+<script>
+  const p = new URLSearchParams(location.search);
+  document.getElementById('r').textContent =
+    p.get('status') === 'succeeded' ? 'Payment received. Thank you!' : 'Payment failed.';
+</script>

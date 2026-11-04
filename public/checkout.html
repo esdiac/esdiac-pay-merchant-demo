@@ -1,0 +1,138 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Checkout</title>
+<style>
+  body { font-family: system-ui, sans-serif; max-width: 420px; margin: 24px auto; }
+  fieldset { margin: 0 0 16px; padding: 12px; border: 1px solid #ddd; }
+  legend { font-weight: 600; }
+  input { width: 100%; box-sizing: border-box; padding: 8px; margin: 4px 0; }
+  .row { display: flex; gap: 8px; }
+  .row input { flex: 1; }
+  .field { height: 40px; border: 1px solid #ccc; margin: 4px 0; }
+  button { padding: 10px 16px; }
+  #msg { color: #b00020; min-height: 1.4em; }
+</style>
+
+<h2>Pay $3.00</h2>
+
+<fieldset>
+  <legend>Card</legend>
+  <div id="number" class="field"></div>
+  <div id="cvv" class="field"></div>
+  <div class="row">
+    <input id="mm" placeholder="MM" maxlength="2" value="12">
+    <input id="yy" placeholder="YYYY" maxlength="4" value="2030">
+  </div>
+</fieldset>
+
+<fieldset>
+  <legend>Billing address</legend>
+  <div class="row">
+    <input id="firstName" placeholder="First name" value="Test">
+    <input id="lastName" placeholder="Last name" value="User">
+  </div>
+  <input id="email" type="email" placeholder="Email" value="test@example.com">
+  <input id="address1" placeholder="Address line 1" value="1 Market St">
+  <div class="row">
+    <input id="locality" placeholder="City" value="San Francisco">
+    <input id="administrativeArea" placeholder="State / region" value="CA">
+  </div>
+  <div class="row">
+    <input id="postalCode" placeholder="Postal code" value="94105">
+    <input id="country" placeholder="Country (2-letter)" maxlength="2" value="US">
+  </div>
+</fieldset>
+
+<button id="pay" disabled>Pay</button>
+<p id="msg"></p>
+
+<script>
+  const $ = (id) => document.getElementById(id);
+  const val = (id) => $(id).value.trim();
+  let session, microform;
+
+  // Calls the gateway's PUBLIC checkout API directly from the browser.
+  async function api(path, options = {}) {
+    const headers = {
+      'X-Client-Secret': session.clientSecret,
+      'Content-Type': 'application/json',
+    };
+    // Free ngrok tunnels return an HTML warning page unless this header is sent.
+    // It triggers a CORS preflight, so it is only added when it is needed.
+    if (session.gatewayUrl.includes('ngrok')) headers['ngrok-skip-browser-warning'] = '1';
+
+    const r = await fetch(`${session.gatewayUrl}/v1/public/checkout/sessions/${session.id}${path}`,
+      { ...options, headers });
+    return r.json();
+  }
+
+  const billing = () => ({
+    firstName: val('firstName'),
+    lastName: val('lastName'),
+    email: val('email') || null,
+    address1: val('address1'),
+    locality: val('locality'),
+    administrativeArea: val('administrativeArea') || null,
+    postalCode: val('postalCode'),
+    country: val('country').toUpperCase(),
+  });
+
+  function loadScript(src, integrity) {
+    return new Promise((ok, fail) => {
+      const s = document.createElement('script');
+      s.src = src;
+      s.integrity = integrity;
+      s.crossOrigin = 'anonymous';
+      s.onload = ok;
+      s.onerror = () => fail(new Error('Could not load the card form library'));
+      document.head.append(s);
+    });
+  }
+
+  async function start() {
+    // Step 1: ask the merchant's own backend for a session
+    session = await (await fetch('/api/checkout', { method: 'POST' })).json();
+    if (!session.id) throw new Error('Could not create a session: ' + JSON.stringify(session));
+
+    // Step 2: init returns the Flex capture context (a JWT)
+    const init = await api('/init');
+    if (!init.captureContext) throw new Error('init failed: ' + JSON.stringify(init));
+
+    // Step 3: the JWT names the Flex library to load
+    const payload = init.captureContext.split('.')[1].replace(/-/g, '+').replace(/_/g, '/');
+    const ctx = JSON.parse(atob(payload)).ctx[0].data;
+    await loadScript(ctx.clientLibrary, ctx.clientLibraryIntegrity);
+
+    // Step 4: mount the hosted card fields (card data never touches this page's JavaScript)
+    microform = new Flex(init.captureContext).microform();
+    microform.createField('number').load('#number');
+    microform.createField('securityCode').load('#cvv');
+    $('pay').disabled = false;
+  }
+
+  // Step 5: tokenize the card, then confirm with the gateway
+  $('pay').onclick = () => {
+    $('msg').textContent = '';
+    $('pay').disabled = true;
+    microform.createToken(
+      { expirationMonth: val('mm'), expirationYear: val('yy') },
+      async (err, transientToken) => {
+        try {
+          if (err) { $('msg').textContent = err.message || JSON.stringify(err); return; }
+          const res = await api('/confirm', {
+            method: 'POST',
+            body: JSON.stringify({ transientToken, billing: billing() }),
+          });
+          console.log('confirm response', res);
+          const redirect = res.redirectUrl || res.redirect || res.redirect_url;
+          if (res.status === 'succeeded' && redirect) { location.href = redirect; return; }
+          $('msg').textContent = res.message || res.error || JSON.stringify(res);
+          if (redirect) location.href = redirect;   // declined too many times, so the session redirects with status=failed
+        } finally {
+          $('pay').disabled = false;
+        }
+      });
+  };
+
+  start().catch((e) => { $('msg').textContent = e.message; });
+</script>
